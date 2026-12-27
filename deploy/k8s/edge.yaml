@@ -49,7 +49,7 @@ spec:
             - -name=$(POD_NAME)
             - -self=http://$(POD_NAME).edge-peers:8080
             - -peers=http://edge-0.edge-peers:8080,http://edge-1.edge-peers:8080,http://edge-2.edge-peers:8080
-            - -origins=http://origin:9000
+            - -origins=http://origin-0.origin:9000,http://origin-1.origin:9000
             - -cache-mb=200
             - -rate=200
             - -burst=400
