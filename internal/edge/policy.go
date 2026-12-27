@@ -46,6 +46,15 @@ func freshness(status int, h http.Header, defaultTTL time.Duration, now time.Tim
 	return defaultTTL, defaultTTL > 0
 }
 
+// ageOf returns the response's Age, or 0 if it is missing or invalid.
+func ageOf(h http.Header) time.Duration {
+	n, err := strconv.Atoi(h.Get("Age"))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
 func parseCacheControl(v string) map[string]string {
 	out := map[string]string{}
 	for _, part := range strings.Split(v, ",") {

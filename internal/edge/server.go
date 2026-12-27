@@ -291,11 +291,15 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, owner, key stri
 	s.peerReqs.Inc("ok")
 
 	now := s.now()
-	e := &cache.Entry{Status: resp.StatusCode, Header: stripHopByHop(resp.Header), Body: body, StoredAt: now}
+	// Date the copy from when the owner stored it, not from now. Otherwise an
+	// old (or already stale) object would start a new lifetime here.
+	storedAt := now.Add(-ageOf(resp.Header))
+	e := &cache.Entry{Status: resp.StatusCode, Header: stripHopByHop(resp.Header), Body: body, StoredAt: storedAt}
 	e.Header.Set("X-Edge-Owner", owner)
 	if s.hot != nil && s.cfg.HotTTL > 0 {
-		if ttl, ok := freshness(resp.StatusCode, resp.Header, 0, now); ok {
-			e.Expires = now.Add(min(ttl, s.cfg.HotTTL))
+		ttl, ok := freshness(resp.StatusCode, resp.Header, 0, storedAt)
+		if left := storedAt.Add(ttl).Sub(now); ok && left > 0 {
+			e.Expires = now.Add(min(left, s.cfg.HotTTL))
 			e.StaleUntil = e.Expires // never serve a stale L1 copy
 			s.hot.Set(key, e)
 		}

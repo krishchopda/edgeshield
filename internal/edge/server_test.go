@@ -410,3 +410,37 @@ func TestForgedXFFIsRateLimited(t *testing.T) {
 		}
 	}
 }
+
+// A stale copy served by the owner must not start a new lifetime in the
+// non-owner's hot cache.
+func TestStaleOwnerCopyNotHotCached(t *testing.T) {
+	o := newOrigin(t, 0)
+	tsA := httptest.NewUnstartedServer(nil)
+	tsB := httptest.NewUnstartedServer(nil)
+	urlA, urlB := "http://"+tsA.Listener.Addr().String(), "http://"+tsB.Listener.Addr().String()
+	peers := []string{urlA, urlB}
+	a := New(Config{NodeName: "a", Self: urlA, Peers: peers, HotTTL: time.Minute},
+		cache.New(1<<20, 4), cache.New(1<<20, 4), newPool(t, o.URL), quiet)
+	b := New(Config{NodeName: "b", Self: urlB, Peers: peers, StaleTTL: time.Minute},
+		cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
+	tsA.Config.Handler, tsB.Config.Handler = a, b
+	tsA.Start()
+	tsB.Start()
+	t.Cleanup(tsA.Close)
+	t.Cleanup(tsB.Close)
+
+	key := keyOwnedBy(a, urlB, "/obj/")
+	get(t, urlB+key) // owner caches it, max-age=1
+	o.fail.Store(true)
+	later := func() time.Time { return time.Now().Add(5 * time.Second) }
+	a.now, b.now = later, later
+	for i := 0; i < 2; i++ {
+		resp, _ := get(t, urlA+key)
+		if resp.Header.Get("X-Cache") != "STALE" {
+			t.Fatalf("request %d: X-Cache %s, want STALE", i, resp.Header.Get("X-Cache"))
+		}
+		if resp.Header.Get("Age") == "0" {
+			t.Fatalf("request %d: owner's Age was lost", i)
+		}
+	}
+}
