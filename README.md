@@ -40,14 +40,14 @@ These were measured with `scripts/demo.sh`, starting from a cold cache, on a 2-v
 
 | | Straight to origin | Through 3-node edge PoP |
 |---|---|---|
-| Throughput | 1,400 req/s | **22,262 req/s (15.9×)** |
-| p50 latency | 45.6 ms | **1.2 ms** |
-| Requests reaching origin | 100% | **2.9%** (97% offload) |
+| Throughput | 1,399 req/s | **23,976 req/s (17.1×)** |
+| p50 latency | 45.7 ms | **1.0 ms** |
+| Requests reaching origin | 100% | **2.7%** (97% offload) |
 | Errors | 0 | 0 |
 
-- **Each object was fetched from origin exactly once per PoP.** The origin request delta (9,653) equals the PoP-wide MISS count (9,653), even though requests were spread at random across all 3 nodes.
-- **Failover:** killing one of two origins 3 seconds into a 10 s run at about 18k req/s caused **0 client errors**.
-- The p99 (49 ms) is set by cold misses, which go to the 40 ms origin. On this cold run, misses are 2.9% of requests, so the 99th percentile lands on one.
+- **Each object was fetched from origin exactly once per PoP.** The origin request delta (9,703) equals the PoP-wide MISS count (9,703), even though requests were spread at random across all 3 nodes.
+- **Failover:** killing one of two origins 3 seconds into a 10 s run at about 20k req/s caused **0 client errors**.
+- The p99 (49 ms) is set by cold misses, which go to the 40 ms origin. On this cold run, misses are 2.7% of requests, so the 99th percentile lands on one.
 
 ## Profiling: finding and removing the peer-hop bottleneck
 
@@ -71,15 +71,15 @@ go tool pprof -top -cum bin/edge cpu.pprof
 
 | | hot cache off | hot cache on (16 MiB) |
 |---|---|---|
-| Throughput | 17,374 req/s | **28,844 req/s (+66%)** |
-| p50 latency | 2.50 ms | **1.48 ms** |
-| p99 latency | 47.7 ms | **12.8 ms** |
-| Edge CPU-seconds per 1M requests | 70.5 | **33.5 (−52%)** |
-| Peak edge memory (RSS) | 52 MiB | 88 MiB |
+| Throughput | 19,198 req/s | **29,775 req/s (+55%)** |
+| p50 latency | 2.27 ms | **1.42 ms** |
+| p99 latency | 46.5 ms | **12.3 ms** |
+| Edge CPU-seconds per 1M requests | 66 | **32 (−52%)** |
+| Peak edge memory (RSS) | 53 MiB | 90 MiB |
 
 **Honest reading of these numbers:**
 - **p99:** part of the drop is real (less CPU contention means less queueing). Part of it is that misses fell below 1% of requests, so p99 no longer lands on a 40 ms origin fetch.
-- **Cost:** about 36 MiB more memory per node, in exchange for half the CPU per request.
+- **Cost:** about 37 MiB more memory per node, in exchange for half the CPU per request.
 - **Freshness:** a hot copy can lag a purge by up to `-hot-ttl`. Purge only clears the node it's sent to. A PoP-wide purge would need to fan out to every node, which isn't built yet.
 
 ## Things that went wrong
