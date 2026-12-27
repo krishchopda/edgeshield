@@ -329,11 +329,11 @@ func (s *Server) clientIP(r *http.Request) string {
 func (s *Server) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
+	// Ready even when every origin is down: the node can still serve cached and
+	// stale objects. Failing here would make Kubernetes pull every edge pod at
+	// once, exactly when stale-if-error is needed. Alert on
+	// edge_origins_available instead.
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if s.pool.Available() == 0 {
-			http.Error(w, "no origins available", http.StatusServiceUnavailable)
-			return
-		}
 		io.WriteString(w, "ready\n")
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {

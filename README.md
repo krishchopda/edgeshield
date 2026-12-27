@@ -32,7 +32,7 @@ A small edge caching tier (a mini CDN point of presence) written in Go with **no
 2. **Local cache**: a fresh hit is served immediately (`X-Cache: HIT`).
 3. **Route to owner**: if another node owns the key, the node first checks its hot cache (`HOT_HIT`). Otherwise it forwards the request once with `X-Edge-Hop` and keeps a copy for at most `-hot-ttl`. If the owner can't be reached, this node fills the object locally, so losing a peer costs cache efficiency, not availability.
 4. **Coalesced fill**: concurrent misses for a key share one origin fetch (`MISS` for the leader, `COALESCED` for followers). The fill runs on a context detached from the client, so if the leader's client disconnects, the followers aren't failed. Uncacheable (private) responses are never handed to a different client.
-5. **Origin failure**: the node serves the stale copy within `-stale-ttl` (`STALE`). Otherwise it returns a 502.
+5. **Origin failure**: the node serves the stale copy within `-stale-ttl` (`STALE`). Otherwise it returns a 502. `/readyz` stays green while origins are down, so Kubernetes keeps sending traffic to nodes that can still serve from cache.
 
 ## Results
 

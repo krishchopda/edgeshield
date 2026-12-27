@@ -293,3 +293,32 @@ func TestHotCacheSkipsPeerHop(t *testing.T) {
 		t.Fatal("private response served from hot cache")
 	}
 }
+
+// If readiness failed with the origins, Kubernetes would stop routing to every
+// edge pod and the stale copies could never be served.
+func TestReadyWhileServingStale(t *testing.T) {
+	o := newOrigin(t, 0)
+	pool, err := upstream.NewPool([]string{o.URL}, upstream.Config{EjectAfter: 1, EjectFor: time.Minute, Attempts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{NodeName: "n", Self: "self", StaleTTL: time.Minute}, cache.New(1<<20, 4), nil, pool, quiet)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	get(t, ts.URL+"/a")
+
+	o.fail.Store(true)
+	s.now = func() time.Time { return time.Now().Add(5 * time.Second) }
+	get(t, ts.URL+"/a") // fails at origin and ejects it
+	if pool.Available() != 0 {
+		t.Fatal("origin should be ejected")
+	}
+	rec := httptest.NewRecorder()
+	s.AdminHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/readyz = %d with origins down, want 200", rec.Code)
+	}
+	if resp, _ := get(t, ts.URL+"/a"); resp.Header.Get("X-Cache") != "STALE" {
+		t.Fatalf("want STALE, got %s", resp.Header.Get("X-Cache"))
+	}
+}
