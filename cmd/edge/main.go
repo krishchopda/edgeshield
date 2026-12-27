@@ -34,6 +34,8 @@ func main() {
 		burst     = flag.Float64("burst", 50, "per-client burst")
 		trustXFF  = flag.Bool("trust-xff", false, "use X-Forwarded-For for client identity (only behind a trusted LB)")
 		accessLog = flag.Bool("access-log", false, "emit JSON access logs")
+		hotMB     = flag.Int64("hot-mb", 16, "hot-object cache for keys owned by other peers, MiB (0 disables)")
+		hotTTL    = flag.Duration("hot-ttl", 5*time.Second, "max lifetime of a hot-cache copy")
 	)
 	flag.Parse()
 
@@ -62,7 +64,8 @@ func main() {
 		Burst:      *burst,
 		TrustXFF:   *trustXFF,
 		AccessLog:  *accessLog,
-	}, cache.New(*cacheMB<<20, *shards), pool, log)
+		HotTTL:     *hotTTL,
+	}, cache.New(*cacheMB<<20, *shards), hotCache(*hotMB), pool, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -97,6 +100,13 @@ func split(s string) []string {
 		}
 	}
 	return out
+}
+
+func hotCache(mb int64) *cache.Cache {
+	if mb <= 0 {
+		return nil
+	}
+	return cache.New(mb<<20, 16)
 }
 
 func hostname() string {

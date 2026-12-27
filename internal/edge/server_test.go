@@ -59,7 +59,7 @@ var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 func standalone(t *testing.T, o *origin, cfg Config) (*Server, *httptest.Server) {
 	cfg.Self = "self"
 	cfg.NodeName = "edge-test"
-	s := New(cfg, cache.New(1<<20, 4), newPool(t, o.URL), quiet)
+	s := New(cfg, cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
 	return s, ts
@@ -160,8 +160,8 @@ func TestPeerRoutingCachesOncePerPoP(t *testing.T) {
 	tsB := httptest.NewUnstartedServer(nil)
 	urlA, urlB := "http://"+tsA.Listener.Addr().String(), "http://"+tsB.Listener.Addr().String()
 	peers := []string{urlA, urlB}
-	a := New(Config{NodeName: "a", Self: urlA, Peers: peers}, cache.New(1<<20, 4), newPool(t, o.URL), quiet)
-	b := New(Config{NodeName: "b", Self: urlB, Peers: peers}, cache.New(1<<20, 4), newPool(t, o.URL), quiet)
+	a := New(Config{NodeName: "a", Self: urlA, Peers: peers}, cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
+	b := New(Config{NodeName: "b", Self: urlB, Peers: peers}, cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
 	tsA.Config.Handler, tsB.Config.Handler = a, b
 	tsA.Start()
 	tsB.Start()
@@ -196,7 +196,7 @@ func TestDeadPeerFallsBackToLocalFill(t *testing.T) {
 	tsA := httptest.NewUnstartedServer(nil)
 	urlA := "http://" + tsA.Listener.Addr().String()
 	a := New(Config{NodeName: "a", Self: urlA, Peers: []string{urlA, dead}, PeerTimeout: 200 * time.Millisecond},
-		cache.New(1<<20, 4), newPool(t, o.URL), quiet)
+		cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
 	tsA.Config.Handler = a
 	tsA.Start()
 	t.Cleanup(tsA.Close)
@@ -244,5 +244,52 @@ func TestMetricsExposition(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("metrics missing %q", want)
 		}
+	}
+}
+
+// With the hot cache on, a non-owner keeps a short-lived copy of what it
+// fetched from the owner, so repeat requests skip the peer hop entirely.
+func TestHotCacheSkipsPeerHop(t *testing.T) {
+	o := newOrigin(t, 0)
+	tsA := httptest.NewUnstartedServer(nil)
+	tsB := httptest.NewUnstartedServer(nil)
+	urlA, urlB := "http://"+tsA.Listener.Addr().String(), "http://"+tsB.Listener.Addr().String()
+	peers := []string{urlA, urlB}
+	a := New(Config{NodeName: "a", Self: urlA, Peers: peers, HotTTL: time.Minute},
+		cache.New(1<<20, 4), cache.New(1<<20, 4), newPool(t, o.URL), quiet)
+	b := New(Config{NodeName: "b", Self: urlB, Peers: peers}, cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
+	tsA.Config.Handler, tsB.Config.Handler = a, b
+	tsA.Start()
+	tsB.Start()
+	t.Cleanup(tsA.Close)
+	t.Cleanup(tsB.Close)
+
+	key := ""
+	for i := 0; ; i++ {
+		if k := fmt.Sprintf("/obj/%d", i); a.ring.Get(k) == urlB {
+			key = k
+			break
+		}
+	}
+	get(t, urlA+key) // MISS at owner, copied into A's hot cache
+	resp, body := get(t, urlA+key)
+	if resp.Header.Get("X-Cache") != "HOT_HIT" || body != "body of "+key {
+		t.Fatalf("want HOT_HIT, got %s", resp.Header.Get("X-Cache"))
+	}
+	if a.peerReqs.Get("ok") != 1 || a.cache.Len() != 0 || o.hits.Load() != 1 {
+		t.Fatalf("peer reqs %d, A main cache %d, origin hits %d; want 1, 0, 1",
+			a.peerReqs.Get("ok"), a.cache.Len(), o.hits.Load())
+	}
+	// Uncacheable responses must never enter the hot cache.
+	pk := ""
+	for i := 0; ; i++ {
+		if k := fmt.Sprintf("/private/%d", i); a.ring.Get(k) == urlB {
+			pk = k
+			break
+		}
+	}
+	get(t, urlA+pk)
+	if resp, _ := get(t, urlA+pk); resp.Header.Get("X-Cache") == "HOT_HIT" {
+		t.Fatal("private response served from hot cache")
 	}
 }

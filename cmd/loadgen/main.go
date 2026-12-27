@@ -97,7 +97,7 @@ func main() {
 	pct := func(p float64) float64 {
 		return float64(lats[min(len(lats)-1, int(p*float64(len(lats))))].Microseconds()) / 1000
 	}
-	served := byCache["HIT"] + byCache["COALESCED"] + byCache["STALE"]
+	served := byCache["HIT"] + byCache["HOT_HIT"] + byCache["COALESCED"] + byCache["STALE"]
 	sum := map[string]any{
 		"requests":      len(all),
 		"duration_s":    elapsed.Seconds(),

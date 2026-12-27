@@ -40,12 +40,16 @@ type Config struct {
 	PeerTimeout time.Duration
 	FillTimeout time.Duration
 	AccessLog   bool
+	// HotTTL bounds how long a non-owner keeps its own copy of an object it
+	// fetched from the owning peer (0 disables the hot-object cache).
+	HotTTL time.Duration
 }
 
 // Server is an edge node.
 type Server struct {
 	cfg     Config
 	cache   *cache.Cache
+	hot     *cache.Cache // small L1 for objects owned by other peers; may be nil
 	ring    *ring.Ring
 	fills   flight.Group
 	limiter *ratelimit.Limiter
@@ -64,7 +68,8 @@ type Server struct {
 }
 
 // New builds a node.
-func New(cfg Config, c *cache.Cache, pool *upstream.Pool, log *slog.Logger) *Server {
+// hot may be nil to disable the hot-object cache.
+func New(cfg Config, c, hot *cache.Cache, pool *upstream.Pool, log *slog.Logger) *Server {
 	if cfg.VNodes <= 0 {
 		cfg.VNodes = 160
 	}
@@ -80,6 +85,7 @@ func New(cfg Config, c *cache.Cache, pool *upstream.Pool, log *slog.Logger) *Ser
 	s := &Server{
 		cfg:     cfg,
 		cache:   c,
+		hot:     hot,
 		ring:    ring.New(cfg.VNodes, cfg.Peers...),
 		limiter: ratelimit.New(cfg.RateLimit, cfg.Burst),
 		pool:    pool,
@@ -161,6 +167,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) string {
 
 	// Route to the node that owns this key so each object is cached once per PoP.
 	if owner := s.ring.Get(key); !fromPeer && owner != "" && owner != s.cfg.Self {
+		if s.hot != nil {
+			if e, fresh, ok := s.hot.Get(key, now); ok && fresh {
+				s.write(w, r, e, "HOT_HIT")
+				return "HOT_HIT"
+			}
+		}
 		if ok := s.forward(w, r, owner, key); ok {
 			return "PEER"
 		}
@@ -233,11 +245,13 @@ func (s *Server) fill(key string, in http.Header) (*fillResult, error) {
 	return &fillResult{entry: e, cacheable: cacheable}, nil
 }
 
-// forward proxies the request to the owning peer. It returns false (having
-// written nothing) if the peer is unreachable or failing, so the caller can
-// fall back to a local fill.
+// forward fetches the object from the owning peer and relays it. Popular
+// objects are also kept briefly in the hot cache, so the hottest keys are
+// served by every node instead of costing a peer hop on every request.
+// It returns false (having written nothing) if the peer is unreachable or
+// failing, so the caller can fall back to a local fill.
 func (s *Server) forward(w http.ResponseWriter, r *http.Request, owner, key string) bool {
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, owner+key, nil)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, owner+key, nil)
 	if err != nil {
 		return false
 	}
@@ -253,25 +267,32 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, owner, key stri
 		return false
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 500 {
-		io.Copy(io.Discard, resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPeerBody+1))
+	if err != nil || resp.StatusCode >= 500 || len(body) > maxPeerBody {
 		s.peerReqs.Inc("error")
 		return false
 	}
 	s.peerReqs.Inc("ok")
-	h := w.Header()
-	for k, vv := range stripHopByHop(resp.Header) {
-		h[k] = vv
+
+	now := s.now()
+	e := &cache.Entry{Status: resp.StatusCode, Header: stripHopByHop(resp.Header), Body: body, StoredAt: now}
+	e.Header.Set("X-Edge-Owner", owner)
+	if s.hot != nil && s.cfg.HotTTL > 0 {
+		if ttl, ok := freshness(resp.StatusCode, resp.Header, 0, now); ok {
+			e.Expires = now.Add(min(ttl, s.cfg.HotTTL))
+			e.StaleUntil = e.Expires // never serve a stale L1 copy
+			s.hot.Set(key, e)
+		}
 	}
-	if cl := resp.Header.Get("Content-Length"); cl != "" {
-		h.Set("Content-Length", cl)
+	label := resp.Header.Get("X-Cache") // the owner's result
+	if label == "" {
+		label = "PEER"
 	}
-	h.Set("X-Edge-Node", s.cfg.NodeName)
-	h.Set("X-Edge-Owner", owner)
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	s.write(w, r, e, label)
 	return true
 }
+
+const maxPeerBody = 32 << 20
 
 func (s *Server) write(w http.ResponseWriter, r *http.Request, e *cache.Entry, label string) {
 	h := w.Header()
