@@ -114,6 +114,12 @@ func (p *Pool) Fetch(ctx context.Context, pathQuery string, hdr http.Header) (*R
 			p.report(o, true)
 			return resp, nil
 		}
+		if errors.Is(err, ErrTooLarge) {
+			// The origin is fine; the object is just over our limit. Don't
+			// count it against the origin or download it again elsewhere.
+			p.report(o, true)
+			return nil, err
+		}
 		p.report(o, false)
 		if err == nil {
 			err = fmt.Errorf("upstream: %s returned %d", o.Base, resp.Status)
