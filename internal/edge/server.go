@@ -5,6 +5,7 @@ package edge
 
 import (
 	"context"
+	"crypto/subtle"
 	"io"
 	"log/slog"
 	"net"
@@ -26,6 +27,10 @@ import (
 // never forwarded again (loop prevention).
 const HopHeader = "X-Edge-Hop"
 
+// PeerTokenHeader carries the PoP's shared secret on forwarded requests.
+// HopHeader alone proves nothing: any client can send it.
+const PeerTokenHeader = "X-Edge-Peer-Token"
+
 // Config configures a node.
 type Config struct {
 	NodeName    string
@@ -43,6 +48,10 @@ type Config struct {
 	// HotTTL bounds how long a non-owner keeps its own copy of an object it
 	// fetched from the owning peer (0 disables the hot-object cache).
 	HotTTL time.Duration
+	// PeerToken is a secret shared by all nodes in the PoP. Only requests that
+	// present it skip the rate limit. Without it, forwarded requests are
+	// rate limited like any other.
+	PeerToken string
 }
 
 // Server is an edge node.
@@ -95,6 +104,9 @@ func New(cfg Config, c, hot *cache.Cache, pool *upstream.Pool, log *slog.Logger)
 		now:     time.Now,
 		Metrics: &metrics.Registry{},
 	}
+	// Relay redirects instead of following them, so the peer token can never be
+	// sent to another host.
+	s.peerCli.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for _, p := range cfg.Peers {
 		s.peers[p] = true
 	}
@@ -149,10 +161,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) string {
 		return "METHOD_NOT_ALLOWED"
 	}
 	hop := r.Header.Get(HopHeader)
-	fromPeer := hop != "" && hop != s.cfg.Self && s.peers[hop]
+	fromPeer := hop != "" && hop != s.cfg.Self && s.peers[hop] && s.validPeerToken(r)
+	exempt := fromPeer && s.cfg.PeerToken != ""
 
 	now := s.now()
-	if !fromPeer && !s.limiter.Allow(s.clientIP(r), now) {
+	if !exempt && !s.limiter.Allow(s.clientIP(r), now) {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return "RATE_LIMITED"
@@ -261,6 +274,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, owner, key stri
 		}
 	}
 	req.Header.Set(HopHeader, s.cfg.Self)
+	if s.cfg.PeerToken != "" {
+		req.Header.Set(PeerTokenHeader, s.cfg.PeerToken)
+	}
 	resp, err := s.peerCli.Do(req)
 	if err != nil {
 		s.peerReqs.Inc("error")
@@ -275,11 +291,15 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, owner, key stri
 	s.peerReqs.Inc("ok")
 
 	now := s.now()
-	e := &cache.Entry{Status: resp.StatusCode, Header: stripHopByHop(resp.Header), Body: body, StoredAt: now}
+	// Date the copy from when the owner stored it, not from now. Otherwise an
+	// old (or already stale) object would start a new lifetime here.
+	storedAt := now.Add(-ageOf(resp.Header))
+	e := &cache.Entry{Status: resp.StatusCode, Header: stripHopByHop(resp.Header), Body: body, StoredAt: storedAt}
 	e.Header.Set("X-Edge-Owner", owner)
 	if s.hot != nil && s.cfg.HotTTL > 0 {
-		if ttl, ok := freshness(resp.StatusCode, resp.Header, 0, now); ok {
-			e.Expires = now.Add(min(ttl, s.cfg.HotTTL))
+		ttl, ok := freshness(resp.StatusCode, resp.Header, 0, storedAt)
+		if left := storedAt.Add(ttl).Sub(now); ok && left > 0 {
+			e.Expires = now.Add(min(left, s.cfg.HotTTL))
 			e.StaleUntil = e.Expires // never serve a stale L1 copy
 			s.hot.Set(key, e)
 		}
@@ -310,11 +330,22 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, e *cache.Entry, l
 	}
 }
 
+// validPeerToken reports whether r carries this PoP's peer token. With no
+// token configured every request passes, but none is exempt from rate limits.
+func (s *Server) validPeerToken(r *http.Request) bool {
+	got := r.Header.Get(PeerTokenHeader)
+	return s.cfg.PeerToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.PeerToken)) == 1
+}
+
+// clientIP identifies the client for rate limiting. With TrustXFF it uses the
+// last X-Forwarded-For entry, the one our own load balancer appended. Earlier
+// entries come from the client and can be forged. This assumes exactly one
+// trusted proxy in front of the node.
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustXFF {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			return strings.TrimSpace(first)
+		xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+		if ip := strings.TrimSpace(xff[strings.LastIndex(xff, ",")+1:]); ip != "" {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -329,11 +360,11 @@ func (s *Server) clientIP(r *http.Request) string {
 func (s *Server) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
+	// Ready even when every origin is down: the node can still serve cached and
+	// stale objects. Failing here would make Kubernetes pull every edge pod at
+	// once, exactly when stale-if-error is needed. Alert on
+	// edge_origins_available instead.
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
-		if s.pool.Available() == 0 {
-			http.Error(w, "no origins available", http.StatusServiceUnavailable)
-			return
-		}
 		io.WriteString(w, "ready\n")
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {

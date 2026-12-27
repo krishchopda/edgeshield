@@ -32,7 +32,7 @@ func main() {
 		stale     = flag.Duration("stale-ttl", 5*time.Minute, "serve stale on origin error for this long past expiry")
 		rps       = flag.Float64("rate", 0, "per-client requests/sec (0 = unlimited)")
 		burst     = flag.Float64("burst", 50, "per-client burst")
-		trustXFF  = flag.Bool("trust-xff", false, "use X-Forwarded-For for client identity (only behind a trusted LB)")
+		trustXFF  = flag.Bool("trust-xff", false, "use X-Forwarded-For for client identity (only behind exactly one trusted LB)")
 		accessLog = flag.Bool("access-log", false, "emit JSON access logs")
 		hotMB     = flag.Int64("hot-mb", 16, "hot-object cache for keys owned by other peers, MiB (0 disables)")
 		hotTTL    = flag.Duration("hot-ttl", 5*time.Second, "max lifetime of a hot-cache copy")
@@ -40,6 +40,13 @@ func main() {
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+
+	// From the environment, not a flag, so it doesn't show up in process lists.
+	peerToken := os.Getenv("EDGE_PEER_TOKEN")
+	if *rps > 0 && len(split(*peers)) > 1 && peerToken == "" {
+		log.Error("-rate with multiple -peers requires EDGE_PEER_TOKEN, or peers would rate limit each other")
+		os.Exit(2)
+	}
 
 	pool, err := upstream.NewPool(split(*origins), upstream.Config{
 		HealthPath:   "/healthz",
@@ -65,6 +72,7 @@ func main() {
 		TrustXFF:   *trustXFF,
 		AccessLog:  *accessLog,
 		HotTTL:     *hotTTL,
+		PeerToken:  peerToken,
 	}, cache.New(*cacheMB<<20, *shards), hotCache(*hotMB), pool, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

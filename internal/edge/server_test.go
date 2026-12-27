@@ -293,3 +293,154 @@ func TestHotCacheSkipsPeerHop(t *testing.T) {
 		t.Fatal("private response served from hot cache")
 	}
 }
+
+// keyOwnedBy returns a path with the given prefix that the ring assigns to owner.
+func keyOwnedBy(s *Server, owner, prefix string) string {
+	for i := 0; ; i++ {
+		if k := fmt.Sprintf("%s%d", prefix, i); s.ring.Get(k) == owner {
+			return k
+		}
+	}
+}
+
+func getWith(t *testing.T, url string, hdr map[string]string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// If readiness failed with the origins, Kubernetes would stop routing to every
+// edge pod and the stale copies could never be served.
+func TestReadyWhileServingStale(t *testing.T) {
+	o := newOrigin(t, 0)
+	pool, err := upstream.NewPool([]string{o.URL}, upstream.Config{EjectAfter: 1, EjectFor: time.Minute, Attempts: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{NodeName: "n", Self: "self", StaleTTL: time.Minute}, cache.New(1<<20, 4), nil, pool, quiet)
+	ts := httptest.NewServer(s)
+	t.Cleanup(ts.Close)
+	get(t, ts.URL+"/a")
+
+	o.fail.Store(true)
+	s.now = func() time.Time { return time.Now().Add(5 * time.Second) }
+	get(t, ts.URL+"/a") // fails at origin and ejects it
+	if pool.Available() != 0 {
+		t.Fatal("origin should be ejected")
+	}
+	rec := httptest.NewRecorder()
+	s.AdminHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/readyz = %d with origins down, want 200", rec.Code)
+	}
+	if resp, _ := get(t, ts.URL+"/a"); resp.Header.Get("X-Cache") != "STALE" {
+		t.Fatalf("want STALE, got %s", resp.Header.Get("X-Cache"))
+	}
+}
+
+func TestForgedHopHeaderIsRateLimited(t *testing.T) {
+	const peer = "http://127.0.0.1:1"
+	for _, token := range []string{"secret", ""} {
+		o := newOrigin(t, 0)
+		s, ts := standalone(t, o, Config{Peers: []string{"self", peer}, PeerToken: token, RateLimit: 0.001, Burst: 1})
+		url := ts.URL + keyOwnedBy(s, "self", "/obj/")
+		forged := map[string]string{HopHeader: peer, PeerTokenHeader: "guess"}
+		if c := getWith(t, url, forged); c != 200 {
+			t.Fatalf("token %q: first request = %d, want 200", token, c)
+		}
+		if c := getWith(t, url, forged); c != 429 {
+			t.Fatalf("token %q: forged peer request = %d, want 429", token, c)
+		}
+	}
+}
+
+func TestRealPeerIsNotRateLimited(t *testing.T) {
+	o := newOrigin(t, 0)
+	tsA := httptest.NewUnstartedServer(nil)
+	tsB := httptest.NewUnstartedServer(nil)
+	urlA, urlB := "http://"+tsA.Listener.Addr().String(), "http://"+tsB.Listener.Addr().String()
+	peers := []string{urlA, urlB}
+	a := New(Config{NodeName: "a", Self: urlA, Peers: peers, PeerToken: "secret"},
+		cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
+	b := New(Config{NodeName: "b", Self: urlB, Peers: peers, PeerToken: "secret", RateLimit: 0.001, Burst: 1},
+		cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
+	tsA.Config.Handler, tsB.Config.Handler = a, b
+	tsA.Start()
+	tsB.Start()
+	t.Cleanup(tsA.Close)
+	t.Cleanup(tsB.Close)
+
+	key := keyOwnedBy(a, urlB, "/obj/")
+	for i := 0; i < 3; i++ {
+		if resp, _ := get(t, urlA+key); resp.StatusCode != 200 {
+			t.Fatalf("forwarded request %d = %d, want 200", i, resp.StatusCode)
+		}
+	}
+	if n := a.peerReqs.Get("ok"); n != 3 {
+		t.Fatalf("peer served %d requests, want 3", n)
+	}
+}
+
+func TestForgedXFFIsRateLimited(t *testing.T) {
+	o := newOrigin(t, 0)
+	_, ts := standalone(t, o, Config{TrustXFF: true, RateLimit: 0.001, Burst: 1})
+	// The load balancer appends the real address after whatever the client sent.
+	for _, c := range []struct {
+		xff  string
+		want int
+	}{
+		{"1.1.1.1, 9.9.9.9", 200},
+		{"2.2.2.2, 9.9.9.9", 429}, // same client, new forged prefix
+		{"1.1.1.1, 8.8.8.8", 200}, // different client
+	} {
+		if got := getWith(t, ts.URL+"/x", map[string]string{"X-Forwarded-For": c.xff}); got != c.want {
+			t.Fatalf("XFF %q = %d, want %d", c.xff, got, c.want)
+		}
+	}
+}
+
+// A stale copy served by the owner must not start a new lifetime in the
+// non-owner's hot cache.
+func TestStaleOwnerCopyNotHotCached(t *testing.T) {
+	o := newOrigin(t, 0)
+	tsA := httptest.NewUnstartedServer(nil)
+	tsB := httptest.NewUnstartedServer(nil)
+	urlA, urlB := "http://"+tsA.Listener.Addr().String(), "http://"+tsB.Listener.Addr().String()
+	peers := []string{urlA, urlB}
+	a := New(Config{NodeName: "a", Self: urlA, Peers: peers, HotTTL: time.Minute},
+		cache.New(1<<20, 4), cache.New(1<<20, 4), newPool(t, o.URL), quiet)
+	b := New(Config{NodeName: "b", Self: urlB, Peers: peers, StaleTTL: time.Minute},
+		cache.New(1<<20, 4), nil, newPool(t, o.URL), quiet)
+	tsA.Config.Handler, tsB.Config.Handler = a, b
+	tsA.Start()
+	tsB.Start()
+	t.Cleanup(tsA.Close)
+	t.Cleanup(tsB.Close)
+
+	key := keyOwnedBy(a, urlB, "/obj/")
+	get(t, urlB+key) // owner caches it, max-age=1
+	o.fail.Store(true)
+	later := func() time.Time { return time.Now().Add(5 * time.Second) }
+	a.now, b.now = later, later
+	for i := 0; i < 2; i++ {
+		resp, _ := get(t, urlA+key)
+		if resp.Header.Get("X-Cache") != "STALE" {
+			t.Fatalf("request %d: X-Cache %s, want STALE", i, resp.Header.Get("X-Cache"))
+		}
+		if resp.Header.Get("Age") == "0" {
+			t.Fatalf("request %d: owner's Age was lost", i)
+		}
+	}
+}

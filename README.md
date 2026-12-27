@@ -28,11 +28,11 @@ A small edge caching tier (a mini CDN point of presence) written in Go with **no
 
 ## Request path
 
-1. **Rate limit**: a token bucket per client IP. Requests forwarded by a peer are exempt, so a client isn't counted twice.
+1. **Rate limit**: a token bucket per client IP. Requests forwarded by a peer are exempt, so a client isn't counted twice. Peers prove who they are with a shared secret (`EDGE_PEER_TOKEN`). Behind a load balancer (`-trust-xff`), the client is the last `X-Forwarded-For` entry, because earlier ones can be forged.
 2. **Local cache**: a fresh hit is served immediately (`X-Cache: HIT`).
 3. **Route to owner**: if another node owns the key, the node first checks its hot cache (`HOT_HIT`). Otherwise it forwards the request once with `X-Edge-Hop` and keeps a copy for at most `-hot-ttl`. If the owner can't be reached, this node fills the object locally, so losing a peer costs cache efficiency, not availability.
 4. **Coalesced fill**: concurrent misses for a key share one origin fetch (`MISS` for the leader, `COALESCED` for followers). The fill runs on a context detached from the client, so if the leader's client disconnects, the followers aren't failed. Uncacheable (private) responses are never handed to a different client.
-5. **Origin failure**: the node serves the stale copy within `-stale-ttl` (`STALE`). Otherwise it returns a 502.
+5. **Origin failure**: the node serves the stale copy within `-stale-ttl` (`STALE`). Otherwise it returns a 502. `/readyz` stays green while origins are down, so Kubernetes keeps sending traffic to nodes that can still serve from cache.
 
 ## Results
 
@@ -115,7 +115,12 @@ curl -i localhost:8080/obj/1          # X-Cache: HIT
 curl -s localhost:9090/metrics | grep edge_
 ```
 
-On Kubernetes: `kubectl apply -f deploy/k8s/` (build and push the image from the `Dockerfile` first).
+On Kubernetes (build and push the image from the `Dockerfile` first):
+
+```bash
+kubectl create secret generic edge-peer --from-literal=token="$(openssl rand -hex 32)"
+kubectl apply -f deploy/k8s/
+```
 
 ## Metrics
 

@@ -1,8 +1,11 @@
+# A StatefulSet behind a headless Service gives each origin its own DNS name,
+# so the edge can health-check, eject and retry origins individually.
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: origin
 spec:
+  serviceName: origin
   replicas: 2
   selector:
     matchLabels: {app: origin}
@@ -25,6 +28,7 @@ kind: Service
 metadata:
   name: origin
 spec:
+  clusterIP: None          # headless: per-pod DNS
   selector: {app: origin}
   ports:
     - {port: 9000}
