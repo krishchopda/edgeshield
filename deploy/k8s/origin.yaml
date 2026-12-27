@@ -1,0 +1,30 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: origin
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: origin}
+  template:
+    metadata:
+      labels: {app: origin}
+    spec:
+      containers:
+        - name: origin
+          image: ghcr.io/krishchopda/edgeshield:latest
+          command: ["/usr/local/bin/origin"]
+          args: ["-listen=:9000", "-latency=40ms"]
+          ports:
+            - {containerPort: 9000}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 9000}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: origin
+spec:
+  selector: {app: origin}
+  ports:
+    - {port: 9000}

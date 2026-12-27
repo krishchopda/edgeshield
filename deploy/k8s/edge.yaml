@@ -1,0 +1,83 @@
+# Edge PoP: a StatefulSet gives each node a stable DNS name
+# (edge-0.edge-peers, edge-1.edge-peers, ...) so the consistent-hash ring is
+# identical on every node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge-peers
+  labels: {app: edge}
+spec:
+  clusterIP: None          # headless: per-pod DNS for peer routing
+  publishNotReadyAddresses: true
+  selector: {app: edge}
+  ports:
+    - {name: http, port: 8080}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: edge
+  labels: {app: edge}
+spec:
+  selector: {app: edge}
+  ports:
+    - {name: http, port: 80, targetPort: 8080}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: edge
+spec:
+  serviceName: edge-peers
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: edge}
+  template:
+    metadata:
+      labels: {app: edge}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: edge
+          image: ghcr.io/krishchopda/edgeshield:latest
+          args:
+            - -name=$(POD_NAME)
+            - -self=http://$(POD_NAME).edge-peers:8080
+            - -peers=http://edge-0.edge-peers:8080,http://edge-1.edge-peers:8080,http://edge-2.edge-peers:8080
+            - -origins=http://origin:9000
+            - -cache-mb=200
+            - -rate=200
+            - -burst=400
+            - -trust-xff
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: admin, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /readyz, port: admin}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 250m, memory: 320Mi}
+            limits: {memory: 384Mi}   # cache-mb + headroom
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: edge
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels: {app: edge}
