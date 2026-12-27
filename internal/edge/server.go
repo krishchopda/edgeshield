@@ -5,6 +5,7 @@ package edge
 
 import (
 	"context"
+	"crypto/subtle"
 	"io"
 	"log/slog"
 	"net"
@@ -26,6 +27,10 @@ import (
 // never forwarded again (loop prevention).
 const HopHeader = "X-Edge-Hop"
 
+// PeerTokenHeader carries the PoP's shared secret on forwarded requests.
+// HopHeader alone proves nothing: any client can send it.
+const PeerTokenHeader = "X-Edge-Peer-Token"
+
 // Config configures a node.
 type Config struct {
 	NodeName    string
@@ -43,6 +48,10 @@ type Config struct {
 	// HotTTL bounds how long a non-owner keeps its own copy of an object it
 	// fetched from the owning peer (0 disables the hot-object cache).
 	HotTTL time.Duration
+	// PeerToken is a secret shared by all nodes in the PoP. Only requests that
+	// present it skip the rate limit. Without it, forwarded requests are
+	// rate limited like any other.
+	PeerToken string
 }
 
 // Server is an edge node.
@@ -95,6 +104,9 @@ func New(cfg Config, c, hot *cache.Cache, pool *upstream.Pool, log *slog.Logger)
 		now:     time.Now,
 		Metrics: &metrics.Registry{},
 	}
+	// Relay redirects instead of following them, so the peer token can never be
+	// sent to another host.
+	s.peerCli.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for _, p := range cfg.Peers {
 		s.peers[p] = true
 	}
@@ -149,10 +161,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) string {
 		return "METHOD_NOT_ALLOWED"
 	}
 	hop := r.Header.Get(HopHeader)
-	fromPeer := hop != "" && hop != s.cfg.Self && s.peers[hop]
+	fromPeer := hop != "" && hop != s.cfg.Self && s.peers[hop] && s.validPeerToken(r)
+	exempt := fromPeer && s.cfg.PeerToken != ""
 
 	now := s.now()
-	if !fromPeer && !s.limiter.Allow(s.clientIP(r), now) {
+	if !exempt && !s.limiter.Allow(s.clientIP(r), now) {
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return "RATE_LIMITED"
@@ -261,6 +274,9 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, owner, key stri
 		}
 	}
 	req.Header.Set(HopHeader, s.cfg.Self)
+	if s.cfg.PeerToken != "" {
+		req.Header.Set(PeerTokenHeader, s.cfg.PeerToken)
+	}
 	resp, err := s.peerCli.Do(req)
 	if err != nil {
 		s.peerReqs.Inc("error")
@@ -310,11 +326,22 @@ func (s *Server) write(w http.ResponseWriter, r *http.Request, e *cache.Entry, l
 	}
 }
 
+// validPeerToken reports whether r carries this PoP's peer token. With no
+// token configured every request passes, but none is exempt from rate limits.
+func (s *Server) validPeerToken(r *http.Request) bool {
+	got := r.Header.Get(PeerTokenHeader)
+	return s.cfg.PeerToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.PeerToken)) == 1
+}
+
+// clientIP identifies the client for rate limiting. With TrustXFF it uses the
+// last X-Forwarded-For entry, the one our own load balancer appended. Earlier
+// entries come from the client and can be forged. This assumes exactly one
+// trusted proxy in front of the node.
 func (s *Server) clientIP(r *http.Request) string {
 	if s.cfg.TrustXFF {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			return strings.TrimSpace(first)
+		xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+		if ip := strings.TrimSpace(xff[strings.LastIndex(xff, ",")+1:]); ip != "" {
+			return ip
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

@@ -57,6 +57,8 @@ spec:
           env:
             - name: POD_NAME
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: EDGE_PEER_TOKEN   # lets peers skip the per-client rate limit
+              valueFrom: {secretKeyRef: {name: edge-peer, key: token}}
           ports:
             - {name: http, containerPort: 8080}
             - {name: admin, containerPort: 9090}
